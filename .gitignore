@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+reports/*.html
+!reports/sample_report.html
+.llm_response_log.jsonl
+.venv/
+venv/
+*.egg-info/
+.DS_Store

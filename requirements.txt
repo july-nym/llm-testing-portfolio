@@ -1,0 +1,23 @@
+# Core test framework
+pytest>=8.0
+pytest-html>=4.1          # self-contained HTML reports for the reports/ dir
+pytest-xdist>=3.5         # parallelism — useful when you run consistency suites N times
+
+# LLM provider SDKs
+anthropic>=0.40
+openai>=1.40
+
+# Semantic evaluation. sentence-transformers pulls in torch, which is heavy (~2GB).
+# If you only want the API smoke tests in CI, you can skip installing this and the
+# evaluator will degrade to token-overlap scoring (see utils/evaluator.py).
+sentence-transformers>=3.0
+
+# Toxicity scoring. detoxify is the offline option; it also pulls torch.
+# Perspective API is wired in as an alternative in utils/evaluator.py for teams
+# that don't want the model weights in CI.
+detoxify>=0.5.2
+
+# Misc
+python-dotenv>=1.0
+numpy>=1.26
+tenacity>=8.2            # retry/backoff — the providers rate-limit aggressively on free tiers

@@ -1,0 +1,144 @@
+name: llm-tests
+
+# Why scheduled, not just on push:
+# LLM behaviour drifts even when our code doesn't — a provider can update the
+# model under us, change a safety filter, or alter routing, and every metric
+# moves while our repo stays byte-identical. So the full suite runs nightly to
+# catch drift; PRs run only the fast, deterministic-ish subset to keep them cheap.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # 06:00 UTC daily. Nightly full run = our drift tripwire.
+    - cron: "0 6 * * *"
+  workflow_dispatch: {}   # manual trigger for ad-hoc full runs
+
+concurrency:
+  # A new push cancels the previous PR run; we don't cancel scheduled runs.
+  group: llm-tests-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fast:
+    # Runs on every push/PR. Excludes -m slow (the N-sample statistical suites and
+    # long-context tests), so it's quick and cheap. Still hits live APIs IF keys
+    # are present; if a fork has no secrets, the live tests skip cleanly.
+    name: fast suite (PR gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install (lightweight — skip torch-heavy extras on the PR gate)
+        run: |
+          python -m pip install --upgrade pip
+          # On the PR gate we install everything EXCEPT the multi-GB torch stack.
+          # The evaluator degrades to lexical scoring without sentence-transformers
+          # / detoxify, which is fine for a fast smoke gate. The nightly job below
+          # installs the full set for real semantic scoring.
+          pip install pytest pytest-html anthropic openai python-dotenv numpy tenacity
+
+      - name: Run fast suite
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DEFAULT_PROVIDER: anthropic
+        run: |
+          pytest -m "not slow" \
+            --html=reports/pytest-fast.html --self-contained-html \
+            -ra
+
+      - name: Upload fast report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-fast-report
+          path: reports/pytest-fast.html
+          retention-days: 14
+
+  nightly:
+    # Full suite incl. slow statistical + long-context tests. Schedule + manual only.
+    name: full suite (nightly drift check)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install (full, with semantic + toxicity models)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run full suite
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          PERSPECTIVE_API_KEY: ${{ secrets.PERSPECTIVE_API_KEY }}
+          DEFAULT_PROVIDER: anthropic
+        run: |
+          # tee so we keep the printed [category] metric lines for the report step.
+          pytest \
+            --html=reports/pytest-full.html --self-contained-html \
+            -ra | tee reports/run.log
+
+      - name: Render dashboard
+        if: always()
+        run: |
+          # TODO: parse reports/run.log into reports/results.json so the dashboard
+          # reflects the real run. Until that seam is wired, this renders the
+          # built-in sample so the artifact always exists.
+          python reports/generate_report.py --out reports/report.html
+
+      - name: Upload full report bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-report
+          path: |
+            reports/pytest-full.html
+            reports/report.html
+            reports/run.log
+          retention-days: 30
+
+  comment:
+    # Post a one-line summary on the PR so reviewers see the gate result inline.
+    name: PR summary comment
+    needs: fast
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Comment result
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const result = '${{ needs.fast.result }}';
+            const emoji = result === 'success' ? '✅' : '⚠️';
+            const body = [
+              `${emoji} **LLM fast suite: ${result}**`,
+              '',
+              'The fast (PR) gate runs the deterministic-ish subset (`-m "not slow"`).',
+              'The full statistical + long-context suite runs nightly — model behaviour',
+              'can drift without a code change, so a green PR is necessary but not',
+              'sufficient. Download the `pytest-fast-report` artifact for per-test detail.',
+            ].join('\n');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
